@@ -140,6 +140,9 @@ pub enum ContractError {
 
     InvalidVarianceConfig = 33,
 
+    /// Administrative pathway rejected: contract is in staging mode and the
+    /// caller is not on the authorised tester allowlist.
+    StagingAccessDenied = 37,
 }
 
 // Contract state keys
@@ -400,6 +403,8 @@ impl TimeLockedUpgradeContract {
         let data = Self::_load_data(&env)?;
         if data.admin != proposer { return Err(ContractError::NotAdmin); }
         proposer.require_auth();
+        // Staging guard: block non-testers during pre-audit phases.
+        admin::assert_staging_access(&env, &proposer)?;
         consume_nonce(&env, &proposer, nonce, salt, salt_signature)?;
         let staged = StagedUpgrade {
             new_wasm_hash,
@@ -415,6 +420,8 @@ impl TimeLockedUpgradeContract {
         let data = Self::_load_data(&env)?;
         if data.admin != executor { return Err(ContractError::NotAdmin); }
         executor.require_auth();
+        // Staging guard: block non-testers during pre-audit phases.
+        admin::assert_staging_access(&env, &executor)?;
         consume_nonce(&env, &executor, nonce, salt, signature)?;
         let pending: StagedUpgrade = env
             .storage()
@@ -448,6 +455,8 @@ impl TimeLockedUpgradeContract {
         let data = Self::_load_data(&env)?;
         if data.admin != canceller { return Err(ContractError::NotAdmin); }
         canceller.require_auth();
+        // Staging guard: block non-testers during pre-audit phases.
+        admin::assert_staging_access(&env, &canceller)?;
         env.storage().instance().remove(&PENDING_UPGRADE_KEY);
         Self::_extend_instance_ttl(&env);
         Ok(())
@@ -459,6 +468,8 @@ impl TimeLockedUpgradeContract {
         if data.admin != caller { return Err(ContractError::NotAdmin); }
         if new_value > data.max_fee_ceiling { return Err(ContractError::FeeCeilingExceeded); }
         caller.require_auth();
+        // Staging guard: block non-testers during pre-audit phases.
+        admin::assert_staging_access(&env, &caller)?;
         consume_nonce(&env, &caller, nonce, salt, signature)?;
         data.value = new_value;
         env.storage().instance().set(&DATA_KEY, &data);
@@ -492,6 +503,8 @@ impl TimeLockedUpgradeContract {
         let data = Self::_load_data(&env)?;
         if data.admin != admin { return Err(ContractError::NotAdmin); }
         admin.require_auth();
+        // Staging guard: block non-testers during pre-audit phases.
+        admin::assert_staging_access(&env, &admin)?;
         env.storage().instance().set(&HB_INTERVAL_KEY, &interval);
         Self::_extend_instance_ttl(&env);
         Ok(())
@@ -631,6 +644,8 @@ impl TimeLockedUpgradeContract {
             return Err(ContractError::NotAdmin);
         }
         admin.require_auth();
+        // Staging guard: block non-testers during pre-audit phases.
+        admin::assert_staging_access(&env, &admin)?;
         // Issue #539: enforce multi-sig consensus before committing.
         crate::auth::require_multisig(&env, &signers)?;
         validate_tier_config(&config)?;
@@ -649,7 +664,62 @@ impl TimeLockedUpgradeContract {
             .unwrap_or_default()
     }
 
-    /// Set the volume and volatility profile for a currency feed.
+    // ── Staging-phase tester allowlist (pre-audit access control) ────────────
+
+    /// Enable or disable staging mode.
+    ///
+    /// While staging is active every administrative pathway (propose_upgrade,
+    /// execute_upgrade, cancel_upgrade, set_value, set_heartbeat_interval,
+    /// set_staking_tier_config, set_asset_feed_metrics) is restricted to the
+    /// addresses on the tester allowlist.  This prevents accidental execution
+    /// of sensitive operations on public test networks before the audit is
+    /// complete.
+    ///
+    /// Only the current admin may call this.
+    pub fn manage_staging_mode(
+        env: Env,
+        caller: Address,
+        active: bool,
+    ) -> Result<(), ContractError> {
+        admin::manage_staging_mode(&env, &caller, active)
+    }
+
+    /// Add `tester` to the staging-phase allowlist.
+    ///
+    /// Only the current admin may call this.  Adding a tester when staging is
+    /// inactive has no effect on day-to-day operation but prepares the list
+    /// for when staging mode is subsequently enabled.
+    pub fn add_tester_account(
+        env: Env,
+        caller: Address,
+        tester: Address,
+    ) -> Result<(), ContractError> {
+        admin::add_tester(&env, &caller, tester)
+    }
+
+    /// Remove `tester` from the staging-phase allowlist.
+    ///
+    /// Only the current admin may call this.  If `tester` is not on the list
+    /// the call is a no-op.
+    pub fn remove_tester_account(
+        env: Env,
+        caller: Address,
+        tester: Address,
+    ) -> Result<(), ContractError> {
+        admin::remove_tester(&env, &caller, tester)
+    }
+
+    /// Returns `true` when staging mode is currently active.
+    pub fn is_staging_active(env: Env) -> bool {
+        admin::is_staging_active(&env)
+    }
+
+    /// Returns `true` when `tester` is on the staging-phase allowlist.
+    pub fn is_authorized_tester(env: Env, tester: Address) -> bool {
+        admin::is_authorized_tester(&env, &tester)
+    }
+
+
     /// Requires multi-signature consensus (≥ 2 valid signers) for cross-border
     /// parameter changes — issue #539.
     pub fn set_asset_feed_metrics(
@@ -665,6 +735,8 @@ impl TimeLockedUpgradeContract {
             return Err(ContractError::NotAdmin);
         }
         admin.require_auth();
+        // Staging guard: block non-testers during pre-audit phases.
+        admin::assert_staging_access(&env, &admin)?;
         // Issue #539: enforce multi-sig consensus before committing.
         crate::auth::require_multisig(&env, &signers)?;
 

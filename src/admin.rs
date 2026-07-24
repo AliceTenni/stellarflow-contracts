@@ -707,3 +707,205 @@ mod issue_410_tests {
         );
     }
 }
+
+// ─── Staging-phase tester allowlist ─────────────────────────────────────────
+//
+// During pre-audit / test-network deployment phases the contract may be
+// switched into "staging mode".  While staging is active, every administrative
+// pathway is restricted to a curated allowlist of tester accounts.  Regular
+// admin callers who are NOT on the allowlist are blocked with
+// `ContractError::StagingAccessDenied` until either:
+//   (a) they are added to the allowlist by the admin, or
+//   (b) staging mode is disabled by the admin.
+//
+// The admin is always implicitly permitted to manage the allowlist itself, but
+// must also be on the list to exercise any other admin pathway while staging
+// is active (this prevents the admin from accidentally exercising critical
+// operations before the audit is complete).
+
+/// Instance-storage key that records whether staging mode is currently active.
+pub(crate) const STAGING_MODE_KEY: Symbol = symbol_short!("STAGING");
+
+/// Instance-storage key for the tester allowlist (`Map<Address, ()>`).
+pub(crate) const TESTERS_KEY: Symbol = symbol_short!("TESTERS");
+
+// ── Read helpers ─────────────────────────────────────────────────────────────
+
+/// Returns `true` when staging mode is currently active.
+///
+/// This is a pure read with no side-effects; callers that need to *enforce*
+/// the restriction should use [`assert_staging_access`] instead.
+pub fn is_staging_active(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get::<_, bool>(&STAGING_MODE_KEY)
+        .unwrap_or(false)
+}
+
+/// Returns `true` when `addr` is on the staging tester allowlist.
+///
+/// The allowlist is empty (and therefore this returns `false` for all
+/// addresses) until testers are explicitly added.
+pub fn is_authorized_tester(env: &Env, addr: &Address) -> bool {
+    let testers: Map<Address, ()> = env
+        .storage()
+        .instance()
+        .get(&TESTERS_KEY)
+        .unwrap_or_else(|| Map::new(env));
+    testers.contains_key(addr.clone())
+}
+
+// ── Guard ─────────────────────────────────────────────────────────────────────
+
+/// Asserts that `caller` is allowed to execute an administrative pathway.
+///
+/// When staging mode is **inactive** this is a no-op — all authorised callers
+/// proceed as normal.
+///
+/// When staging mode is **active** the caller must appear on the tester
+/// allowlist; otherwise `ContractError::StagingAccessDenied` is returned.
+///
+/// Call this function inside every administrative pathway *after* the basic
+/// admin identity check and `require_auth()` so that the Soroban auth tree is
+/// complete before the staging gate is applied.
+pub fn assert_staging_access(env: &Env, caller: &Address) -> Result<(), ContractError> {
+    if is_staging_active(env) && !is_authorized_tester(env, caller) {
+        return Err(ContractError::StagingAccessDenied);
+    }
+    Ok(())
+}
+
+// ── Mutating helpers (admin-only) ─────────────────────────────────────────────
+
+/// Enable or disable staging mode.
+///
+/// Only the current admin may call this.  Enabling staging mode immediately
+/// restricts all administrative pathways to the tester allowlist.
+///
+/// # Errors
+/// - `ContractError::NotInitialized` — contract has not been initialised.
+/// - `ContractError::NotAdmin` — `caller` is not the current admin.
+pub fn manage_staging_mode(
+    env: &Env,
+    caller: &Address,
+    active: bool,
+) -> Result<(), ContractError> {
+    let data: ContractData = env
+        .storage()
+        .instance()
+        .get(&DATA_KEY)
+        .ok_or(ContractError::NotInitialized)?;
+
+    if data.admin != *caller {
+        return Err(ContractError::NotAdmin);
+    }
+    caller.require_auth();
+
+    env.storage().instance().set(&STAGING_MODE_KEY, &active);
+    Ok(())
+}
+
+/// Add `tester` to the staging-phase allowlist.
+///
+/// Only the current admin may call this.  Adding a tester when staging mode
+/// is inactive has no visible effect on normal operation but is persisted so
+/// the list is ready when staging mode is subsequently enabled.
+///
+/// # Errors
+/// - `ContractError::NotInitialized` — contract has not been initialised.
+/// - `ContractError::NotAdmin` — `caller` is not the current admin.
+pub fn add_tester(
+    env: &Env,
+    caller: &Address,
+    tester: Address,
+) -> Result<(), ContractError> {
+    let data: ContractData = env
+        .storage()
+        .instance()
+        .get(&DATA_KEY)
+        .ok_or(ContractError::NotInitialized)?;
+
+    if data.admin != *caller {
+        return Err(ContractError::NotAdmin);
+    }
+    caller.require_auth();
+
+    let mut testers: Map<Address, ()> = env
+        .storage()
+        .instance()
+        .get(&TESTERS_KEY)
+        .unwrap_or_else(|| Map::new(env));
+    testers.set(tester, ());
+    env.storage().instance().set(&TESTERS_KEY, &testers);
+    Ok(())
+}
+
+/// Remove `tester` from the staging-phase allowlist.
+///
+/// Only the current admin may call this.  If `tester` is not on the list the
+/// call is silently a no-op (idempotent remove).
+///
+/// # Errors
+/// - `ContractError::NotInitialized` — contract has not been initialised.
+/// - `ContractError::NotAdmin` — `caller` is not the current admin.
+pub fn remove_tester(
+    env: &Env,
+    caller: &Address,
+    tester: Address,
+) -> Result<(), ContractError> {
+    let data: ContractData = env
+        .storage()
+        .instance()
+        .get(&DATA_KEY)
+        .ok_or(ContractError::NotInitialized)?;
+
+    if data.admin != *caller {
+        return Err(ContractError::NotAdmin);
+    }
+    caller.require_auth();
+
+    let mut testers: Map<Address, ()> = env
+        .storage()
+        .instance()
+        .get(&TESTERS_KEY)
+        .unwrap_or_else(|| Map::new(env));
+    testers.remove(tester);
+    env.storage().instance().set(&TESTERS_KEY, &testers);
+    Ok(())
+}
+
+// ─── is_paused / assert_not_revoked (referenced in lib.rs) ──────────────────
+//
+// These two functions are called by lib.rs but had not yet been written into
+// admin.rs.  They are added here so the module is self-contained and the
+// compiler can resolve the call-sites.
+
+/// Instance-storage key for the contract-paused flag.
+pub(crate) const PAUSED_KEY: Symbol = symbol_short!("PAUSED");
+
+/// Returns `true` when the contract has been administratively paused.
+///
+/// A paused contract rejects all state-mutating calls via
+/// `assert_contract_is_active` in `lib.rs`.
+pub fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get::<_, bool>(&PAUSED_KEY)
+        .unwrap_or(false)
+}
+
+/// Asserts that `addr` has not been flagged as a revoked signer.
+///
+/// Returns `ContractError::RevokedAddress` when the address is found in the
+/// revoked-signer set stored under `REVOKED_SIGNER_KEY`.
+pub fn assert_not_revoked(env: &Env, addr: &Address) -> Result<(), ContractError> {
+    let revoked: Map<Address, ()> = env
+        .storage()
+        .instance()
+        .get(&REVOKED_SIGNER_KEY)
+        .unwrap_or_else(|| Map::new(env));
+    if revoked.contains_key(addr.clone()) {
+        return Err(ContractError::RevokedAddress);
+    }
+    Ok(())
+}

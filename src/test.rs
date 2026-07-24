@@ -1337,3 +1337,166 @@ fn test_node_profile_ttl_extension() {
     assert_eq!(rate, 100);
 }
 
+
+// ─── Staging-phase tester allowlist tests ────────────────────────────────────
+
+#[test]
+fn test_staging_mode_inactive_by_default() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    // Staging mode must be off at deployment.
+    assert!(!client.is_staging_active());
+}
+
+#[test]
+fn test_enable_staging_mode_succeeds_for_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    client.manage_staging_mode(&admin, &true);
+    assert!(client.is_staging_active());
+
+    // Admin can also disable it.
+    client.manage_staging_mode(&admin, &false);
+    assert!(!client.is_staging_active());
+}
+
+#[test]
+fn test_enable_staging_mode_rejected_for_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let intruder = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    let result = client.try_manage_staging_mode(&intruder, &true);
+    assert_eq!(result, Err(Ok(ContractError::NotAdmin)));
+}
+
+#[test]
+fn test_add_and_remove_tester_account() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let tester = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    // Not on the list yet.
+    assert!(!client.is_authorized_tester(&tester));
+
+    client.add_tester_account(&admin, &tester);
+    assert!(client.is_authorized_tester(&tester));
+
+    client.remove_tester_account(&admin, &tester);
+    assert!(!client.is_authorized_tester(&tester));
+}
+
+#[test]
+fn test_add_tester_rejected_for_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let intruder = soroban_sdk::Address::generate(&env);
+    let tester = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    let result = client.try_add_tester_account(&intruder, &tester);
+    assert_eq!(result, Err(Ok(ContractError::NotAdmin)));
+}
+
+#[test]
+fn test_staging_access_denied_when_caller_not_on_allowlist() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    // Enable staging mode — admin is NOT on the tester list.
+    client.manage_staging_mode(&admin, &true);
+
+    // set_heartbeat_interval should be blocked.
+    let result = client.try_set_heartbeat_interval(&300u64, &admin);
+    assert_eq!(result, Err(Ok(ContractError::StagingAccessDenied)));
+}
+
+#[test]
+fn test_staging_access_allowed_when_caller_is_on_allowlist() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    // Add admin to the tester list before activating staging.
+    client.add_tester_account(&admin, &admin);
+    client.manage_staging_mode(&admin, &true);
+
+    // Now the same operation should succeed.
+    client.set_heartbeat_interval(&300u64, &admin);
+    assert_eq!(client.get_heartbeat_interval(), 300u64);
+}
+
+#[test]
+fn test_staging_inactive_allows_all_callers_through() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    // Staging is off by default; admin (not on tester list) should still succeed.
+    client.set_heartbeat_interval(&600u64, &admin);
+    assert_eq!(client.get_heartbeat_interval(), 600u64);
+}
+
+#[test]
+fn test_remove_tester_idempotent_when_not_present() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, TimeLockedUpgradeContract);
+    let client = TimeLockedUpgradeContractClient::new(&env, &contract_id);
+
+    let admin = soroban_sdk::Address::generate(&env);
+    let ghost = soroban_sdk::Address::generate(&env);
+    let treasury = soroban_sdk::Address::generate(&env);
+    client.initialize(&admin, &treasury);
+
+    // Removing an address that was never added must not panic or error.
+    client.remove_tester_account(&admin, &ghost);
+    assert!(!client.is_authorized_tester(&ghost));
+}
